@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The CI of a DeckCast program (Air, Dub, Keep, Label): the format and doc summary checks, the build and the
+# tests on each platform of the matrix, and the benchmarks. The CI workflow of a program calls it with
+# "uses: deckcast/.github/.github/workflows/app-ci.yml@main" and adds its own jobs.
+#
+# The caller keeps the triggers (docs-only changes do not run the compiler jobs), the concurrency group and
+# the permissions. The cache rules are in docs/ci-caches.md of this repository.
+#
+# Test selection. A pull request builds and tests only the code that it changes, and the code that uses it.
+# external/core/tools/ci_select.py reads the CMake code model and the changed files; a new external/core
+# commit counts as the core files that changed. A change that is in no target (for example a workflow,
+# cmake/* or vcpkg.json) runs all the tests. Each push to main, the nightly run and a manual run run all the
+# tests. See docs/ci-test-selection.md in core.
+name: Program CI
+
+on:
+  workflow_call:
+    inputs:
+      program:
+        description: The name of the program, for example Dub.
+        required: true
+        type: string
+      bench-prefix:
+        description: The start of the names of the benchmark executables, for example dub (dub_engine_bench).
+        required: true
+        type: string
+      source-dirs:
+        description: The folders with C++ sources, separated by spaces, for the format and doc summary checks.
+        required: true
+        type: string
+      matrix:
+        description: The build jobs, as a JSON list of {os, preset, triplet, msvc_arch, save_vcpkg, configure_args}.
+        required: false
+        type: string
+        default: >-
+          [
+            {"os": "windows-2022", "preset": "windows-msvc-ninja", "triplet": "x64-windows", "msvc_arch": "x64", "save_vcpkg": true},
+            {"os": "ubuntu-24.04", "preset": "linux-gcc", "triplet": "x64-linux", "save_vcpkg": true},
+            {"os": "ubuntu-24.04", "preset": "linux-clang", "triplet": "x64-linux", "save_vcpkg": false},
+            {"os": "ubuntu-24.04", "preset": "asan", "triplet": "x64-linux", "save_vcpkg": false},
+            {"os": "macos-latest", "preset": "macos-clang", "triplet": "arm64-osx", "save_vcpkg": true}
+          ]
+      linux-packages:
+        description: The apt packages of the build jobs. Empty uses the list of setup-build (the window toolkit).
+        required: false
+        type: string
+        default: ""
+      display:
+        description: Run the Linux tests and benchmarks on a virtual X display (for the window tests).
+        required: false
+        type: boolean
+        default: true
+      vcpkg-tag:
+        description: The vcpkg release.
+        required: false
+        type: string
+        default: "2026.10.16"
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_TAG: ${{ inputs.vcpkg-tag }}
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VCPKG_DOWNLOADS: ${{ github.workspace }}/vcpkg-downloads
+  VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/vcpkg-cache,readwrite"
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 500M
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  # True only for a push to main. See docs/ci-caches.md.
+  SAVE_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  checks:
+    name: Format and doc summaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Check format
+        env:
+          DIRS: ${{ inputs.source-dirs }}
+        run: |
+          # shellcheck disable=SC2086 # The list is split on purpose.
+          find $DIRS \( -name '*.cpp' -o -name '*.hpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
+      - name: Check doc summaries
+        env:
+          DIRS: ${{ inputs.source-dirs }}
+        run: |
+          for dir in $DIRS; do python3 -I external/core/tools/check_doc_summaries.py "$dir"; done
+
+  build:
+    name: ${{ matrix.preset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Set up the build
+        id: setup
+        uses: deckcast/.github/actions/setup-build@main
+        with:
+          preset: ${{ matrix.preset }}
+          triplet: ${{ matrix.triplet }}
+          msvc-arch: ${{ matrix.msvc_arch || 'x64' }}
+          linux-packages: ${{ inputs.linux-packages }}
+      - name: Ask CMake for the code model
+        run: cmake -E make_directory build/${{ matrix.preset }}/.cmake/api/v1/query && cmake -E touch build/${{ matrix.preset }}/.cmake/api/v1/query/codemodel-v2
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }} ${{ matrix.configure_args }}
+      - name: Select the targets
+        id: select
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BUILD_DIR: build/${{ matrix.preset }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then py=python; else py=python3; fi
+          "$py" -I external/core/tools/ci_select.py --build "$BUILD_DIR" --base "$BASE_SHA" \
+            --ignore 'external/core/.github/*' --ignore 'external/core/tools/*' \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Build
+        shell: bash
+        env:
+          TARGETS: ${{ steps.select.outputs.build_targets_file }}
+          PRESET: ${{ matrix.preset }}
+        run: |
+          if [ -z "$TARGETS" ]; then cmake --build --preset "$PRESET"; exit 0; fi
+          targets="$(tr -d '\r' < "$TARGETS")"
+          if [ -z "$targets" ]; then echo "This change affects no targets to build."; exit 0; fi
+          # shellcheck disable=SC2086 # The list is split on purpose.
+          cmake --build --preset "$PRESET" --target $targets
+      - name: Select the tests
+        id: tests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BUILD_DIR: build/${{ matrix.preset }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then py=python; else py=python3; fi
+          "$py" -I external/core/tools/ci_select.py --build "$BUILD_DIR" --base "$BASE_SHA" \
+            --ignore 'external/core/.github/*' --ignore 'external/core/tools/*' \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Test
+        shell: bash
+        env:
+          SELECTED: ${{ steps.tests.outputs.tests_file }}
+          PRESET: ${{ matrix.preset }}
+          DISPLAY_TESTS: ${{ inputs.display }}
+        run: |
+          filter=()
+          if [ -n "$SELECTED" ]; then
+            if [ ! -s "$SELECTED" ]; then echo "This change affects no tests."; exit 0; fi
+            filter=(--tests-from-file "$SELECTED")
+          fi
+          if [ "$RUNNER_OS" = "Linux" ] && [ "$DISPLAY_TESTS" = "true" ]; then
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset "$PRESET" "${filter[@]}"
+          else
+            ctest --preset "$PRESET" "${filter[@]}"
+          fi
+      - name: Upload golden-image failures
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: golden-failures-${{ matrix.preset }}
+          path: build/${{ matrix.preset }}/**/golden-failures
+          if-no-files-found: ignore
+      - name: Save the caches
+        if: always()
+        uses: deckcast/.github/actions/save-build-caches@main
+        with:
+          preset: ${{ matrix.preset }}
+          triplet: ${{ matrix.triplet }}
+          save-vcpkg: ${{ matrix.save_vcpkg }}
+          job-status: ${{ job.status }}
+          vcpkg-cache-hit: ${{ steps.setup.outputs.vcpkg-cache-hit }}
+          vcpkg-file-count: ${{ steps.setup.outputs.vcpkg-file-count }}
+          deps-cache-hit: ${{ steps.setup.outputs.deps-cache-hit }}
+
+  # Runs the Google Benchmark executables in a Release build (project policy: benchmark hot paths). A push to
+  # main saves its results as the baseline. A pull request compares its results with the last baseline and
+  # writes the table to the job summary. A slowdown of more than 15% gives a warning, but does not fail the
+  # job: shared CI computers are noisy, so a person decides.
+  benchmarks:
+    name: benchmarks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Set up the build
+        id: setup
+        uses: deckcast/.github/actions/setup-build@main
+        with:
+          preset: linux-bench
+          triplet: x64-linux
+          linux-packages: ${{ inputs.linux-packages }}
+      - name: Ask CMake for the code model
+        run: cmake -E make_directory build/linux-bench/.cmake/api/v1/query && cmake -E touch build/linux-bench/.cmake/api/v1/query/codemodel-v2
+      - name: Configure
+        run: cmake --preset linux-bench
+      - name: Select the benchmarks
+        id: select
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -I external/core/tools/ci_select.py --build build/linux-bench --base "$BASE_SHA" \
+            --ignore 'external/core/.github/*' --ignore 'external/core/tools/*' \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Build
+        env:
+          TARGETS: ${{ steps.select.outputs.build_targets_file }}
+        run: |
+          if [ -z "$TARGETS" ]; then cmake --build --preset linux-bench; exit 0; fi
+          targets="$(grep '_bench$' "$TARGETS" | tr -d '\r' || true)"
+          if [ -z "$targets" ]; then echo "This change affects no benchmarks to build."; exit 0; fi
+          # shellcheck disable=SC2086 # The list is split on purpose.
+          cmake --build --preset linux-bench --target $targets
+      - name: Run benchmarks
+        env:
+          AFFECTED: ${{ steps.select.outputs.targets_file }}
+          PREFIX: ${{ inputs.bench-prefix }}
+          DISPLAY_TESTS: ${{ inputs.display }}
+        # A pull request runs only the benchmarks of the targets that it changes.
+        run: |
+          mkdir -p bench-new
+          run=()
+          if [ "$DISPLAY_TESTS" = "true" ]; then run=(xvfb-run -a -s "-screen 0 1920x1080x24 -noreset"); fi
+          for bench in build/linux-bench/libs/*/"${PREFIX}"_*_bench; do
+            if [ -n "$AFFECTED" ] && ! grep -qx "$(basename "$bench")" "$AFFECTED"; then continue; fi
+            [ -x "$bench" ] || continue
+            "${run[@]}" "$bench" --benchmark_min_time=0.2s --benchmark_repetitions=3 --benchmark_report_aggregates_only=true \
+              --benchmark_out="bench-new/$(basename "$bench").json" --benchmark_out_format=json
+          done
+      - name: Restore the main baseline
+        id: baseline
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: bench-main
+          key: bench-main-${{ github.event.pull_request.base.sha }}
+          restore-keys: bench-main-
+      - name: Compare with main
+        if: github.event_name == 'pull_request' && steps.baseline.outputs.cache-matched-key != ''
+        run: python3 -I external/core/tools/compare_benchmarks.py bench-main bench-new --threshold 15 --summary "$GITHUB_STEP_SUMMARY"
+      - name: No baseline
+        if: github.event_name == 'pull_request' && steps.baseline.outputs.cache-matched-key == ''
+        run: echo "No benchmark baseline from main yet. The next push to main makes one." >> "$GITHUB_STEP_SUMMARY"
+      - name: Make the main baseline
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cp -r bench-new bench-main
+      - name: Save the main baseline
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: bench-main
+          key: bench-main-${{ github.sha }}
+      - name: Upload results
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmarks-${{ github.sha }}
+          path: bench-new
+          if-no-files-found: ignore
+      - name: Save the caches
+        if: always()
+        uses: deckcast/.github/actions/save-build-caches@main
+        with:
+          preset: linux-bench
+          triplet: x64-linux
+          job-status: ${{ job.status }}
+          deps-cache-hit: ${{ steps.setup.outputs.deps-cache-hit }}

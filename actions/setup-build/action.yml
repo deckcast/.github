@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Prepares a runner to build a DeckCast repository with CMake presets: the build tools, the MSVC developer
+# environment (Windows), the vcpkg tool, the vcpkg packages, ccache and the FetchContent sources. The CI
+# workflows of core and of the programs use it, so that all the repositories prepare a build in the same way.
+#
+# The caller sets VCPKG_TAG, VCPKG_ROOT, VCPKG_DOWNLOADS, VCPKG_BINARY_SOURCES and CCACHE_DIR in env.
+# This action only restores the caches. The caller saves them with save-build-caches, because only the
+# caller knows if the job succeeded. See docs/ci-caches.md in this repository for the cache rules.
+name: Set up a DeckCast build
+description: Install the build tools, vcpkg and ccache, and restore their caches and the FetchContent sources.
+
+inputs:
+  preset:
+    description: The configure preset. The FetchContent sources are in build/<preset>/_deps.
+    required: true
+  triplet:
+    description: The vcpkg triplet, for the key of the vcpkg packages.
+    required: true
+  ccache-key:
+    description: The name of the ccache entry, without the commit. Empty uses the preset.
+    required: false
+    default: ""
+  msvc-arch:
+    description: The architecture argument of vcvarsall.bat (Windows only).
+    required: false
+    default: x64
+  linux-packages:
+    description: >-
+      The apt packages to install on Linux. Empty installs the build tools and the files of the window
+      toolkit: X11, Wayland with a headless Weston, Xvfb for a virtual display, and Mesa for OpenGL.
+    required: false
+    default: ""
+  macos-packages:
+    description: The Homebrew packages to install on macOS.
+    required: false
+    default: ninja ccache nasm autoconf autoconf-archive automake libtool
+
+outputs:
+  vcpkg-cache-hit:
+    description: "'true' when the full vcpkg packages entry was restored."
+    value: ${{ steps.vcpkg-pkgs.outputs.cache-hit }}
+  vcpkg-file-count:
+    description: The number of files in the vcpkg caches after the restore.
+    value: ${{ steps.vcpkg-before.outputs.count }}
+  deps-cache-hit:
+    description: "'true' when the FetchContent sources were restored."
+    value: ${{ steps.deps.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Make cache folders
+      shell: bash
+      # vcpkg stops when VCPKG_DOWNLOADS is not a folder, so make the folders before vcpkg runs.
+      run: mkdir -p vcpkg-cache vcpkg-downloads .ccache
+
+    - name: Install build tools (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        PACKAGES: >-
+          ${{ inputs.linux-packages || 'ninja-build ccache nasm autoconf autoconf-archive automake libtool libx11-dev
+          xvfb xauth libgl1-mesa-dri libwayland-dev wayland-protocols libxkbcommon-dev weston' }}
+      # The Microsoft package list is often slow or broken, and no build uses it.
+      run: |
+        sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+        sudo apt-get update
+        # shellcheck disable=SC2086 # The list is split on purpose.
+        sudo apt-get install -y $PACKAGES
+    - name: Install build tools (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.macos-packages }}
+      run: |
+        # shellcheck disable=SC2086 # The list is split on purpose.
+        brew install $PACKAGES
+    - name: Install build tools (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: choco install -y --no-progress ninja ccache
+    - name: Set up the MSVC developer environment (Windows)
+      if: runner.os == 'Windows'
+      # This step runs vcvarsall.bat and keeps the variables that it changes.
+      # It replaces ilammy/msvc-dev-cmd, which uses the deprecated Node.js 20 runtime.
+      shell: pwsh
+      env:
+        MSVC_ARCH: ${{ inputs.msvc-arch }}
+      run: |
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $vs) { throw 'Visual Studio with the MSVC tools is not installed.' }
+        $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+        $before = @{}
+        Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+        $lines = cmd /c "`"$vcvars`" $env:MSVC_ARCH >nul && set"
+        if ($LASTEXITCODE -ne 0) { throw "vcvarsall.bat $env:MSVC_ARCH failed." }
+        foreach ($line in $lines) {
+          if ($line -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -cne $Matches[2]) {
+            "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+        }
+    - name: Use our vcpkg (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      # The developer environment points VCPKG_ROOT at the copy in Visual Studio. Point it back.
+      run: echo "VCPKG_ROOT=$GITHUB_WORKSPACE/vcpkg" >> "$GITHUB_ENV"
+
+    - name: Restore vcpkg tool
+      id: vcpkg-tool
+      uses: actions/cache@v6
+      with:
+        path: ${{ github.workspace }}/vcpkg
+        key: vcpkg-tool-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
+    - name: Get vcpkg
+      if: steps.vcpkg-tool.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone --depth 1 --branch "$VCPKG_TAG" https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+        if [ "$RUNNER_OS" = "Windows" ]; then "$VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics; else "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics; fi
+
+    # The key hashes the manifest and the overlay ports of the repository and of external/core. A file that
+    # a repository does not have adds nothing.
+    - name: Restore vcpkg packages
+      id: vcpkg-pkgs
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ github.workspace }}/vcpkg-cache
+          ${{ github.workspace }}/vcpkg-downloads
+        key: vcpkg-pkgs-${{ env.VCPKG_TAG }}-${{ inputs.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'external/core/ports/**') }}-full
+        restore-keys: |
+          vcpkg-pkgs-${{ env.VCPKG_TAG }}-${{ inputs.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'external/core/ports/**') }}-
+          vcpkg-pkgs-${{ env.VCPKG_TAG }}-${{ inputs.triplet }}-
+    # A partial entry comes from a failed or cancelled run. A tool folder in it can be incomplete (for example a
+    # cmake.exe that was cut off), and vcpkg refuses to extract over it. The archives stay, so vcpkg extracts
+    # the tools again.
+    - name: Remove extracted vcpkg tools of a partial cache
+      if: contains(steps.vcpkg-pkgs.outputs.cache-matched-key, '-partial-')
+      shell: bash
+      run: rm -rf vcpkg-downloads/tools vcpkg-downloads/temp
+    - name: Count vcpkg cache files
+      id: vcpkg-before
+      shell: bash
+      run: echo "count=$(find vcpkg-cache vcpkg-downloads -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+    - name: Restore ccache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-${{ inputs.ccache-key || inputs.preset }}-${{ github.sha }}
+        restore-keys: ccache-${{ inputs.ccache-key || inputs.preset }}-
+    - name: Use ccache
+      shell: bash
+      run: |
+        echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+        echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+        echo "CMAKE_OBJCXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+        ccache --zero-stats
+
+    # Only the "-src" and "-subbuild" folders. The "-build" folders are not kept, because ccache makes them
+    # again quickly. One entry for each preset and each version of the CMake files.
+    - name: Restore FetchContent sources
+      id: deps
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          build/${{ inputs.preset }}/_deps/*-src
+          build/${{ inputs.preset }}/_deps/*-subbuild
+        key: deps-${{ inputs.preset }}-${{ hashFiles('cmake/*.cmake', 'external/core/cmake/*.cmake') }}
