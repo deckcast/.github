@@ -103,7 +103,7 @@ jobs:
           submodules: recursive
       - name: Set up the build
         id: setup
-        uses: deckcast/.github/actions/setup-build@claude/project-thread-3819c3
+        uses: deckcast/.github/actions/setup-build@main
         with:
           preset: ${{ matrix.preset }}
           triplet: ${{ matrix.triplet }}
@@ -174,7 +174,7 @@ jobs:
           if-no-files-found: ignore
       - name: Save the caches
         if: always()
-        uses: deckcast/.github/actions/save-build-caches@claude/project-thread-3819c3
+        uses: deckcast/.github/actions/save-build-caches@main
         with:
           preset: ${{ matrix.preset }}
           triplet: ${{ matrix.triplet }}
@@ -197,7 +197,7 @@ jobs:
           submodules: recursive
       - name: Set up the build
         id: setup
-        uses: deckcast/.github/actions/setup-build@claude/project-thread-3819c3
+        uses: deckcast/.github/actions/setup-build@main
         with:
           preset: linux-bench
           triplet: x64-linux
@@ -271,7 +271,7 @@ jobs:
           if-no-files-found: ignore
       - name: Save the caches
         if: always()
-        uses: deckcast/.github/actions/save-build-caches@claude/project-thread-3819c3
+        uses: deckcast/.github/actions/save-build-caches@main
         with:
           preset: linux-bench
           triplet: x64-linux
