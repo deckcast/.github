@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Saves the caches that setup-build restored. Call it at the end of the job with "if: always()" and with
+# job-status set to ${{ job.status }}, so that it also runs after a failure or a cancel.
+#
+# - FetchContent sources and ccache: only a push to main saves them (SAVE_CACHES), because each pull request
+#   run would save about 5 GB and push the entries of main out of the 10 GB of the repository.
+# - vcpkg packages: only the job that save-vcpkg names for its triplet saves them, and only when it added
+#   files. A failed or cancelled job saves a "partial" entry, so that a long first build is not lost.
+name: Save the caches of a DeckCast build
+description: Save the FetchContent sources, ccache and the vcpkg packages that setup-build restored.
+
+inputs:
+  preset:
+    description: The configure preset, as given to setup-build.
+    required: true
+  triplet:
+    description: The vcpkg triplet, as given to setup-build.
+    required: true
+  ccache-key:
+    description: The name of the ccache entry, as given to setup-build.
+    required: false
+    default: ""
+  save-vcpkg:
+    description: "'true' when this job saves the vcpkg packages of its triplet. One job for each triplet."
+    required: false
+    default: "false"
+  job-status:
+    description: The status of the job (job.status).
+    required: true
+  vcpkg-cache-hit:
+    description: The vcpkg-cache-hit output of setup-build.
+    required: false
+    default: ""
+  vcpkg-file-count:
+    description: The vcpkg-file-count output of setup-build.
+    required: false
+    default: "0"
+  deps-cache-hit:
+    description: The deps-cache-hit output of setup-build.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Save FetchContent sources
+      if: always() && env.SAVE_CACHES == 'true' && inputs.deps-cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          build/${{ inputs.preset }}/_deps/*-src
+          build/${{ inputs.preset }}/_deps/*-subbuild
+        key: deps-${{ inputs.preset }}-${{ hashFiles('cmake/*.cmake', 'external/core/cmake/*.cmake') }}
+
+    - name: Show ccache statistics
+      if: always()
+      shell: bash
+      run: ccache --show-stats || true
+    - name: Save ccache
+      if: always() && env.SAVE_CACHES == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-${{ inputs.ccache-key || inputs.preset }}-${{ github.sha }}
+
+    - name: Check for new vcpkg cache files
+      id: vcpkg-after
+      if: always() && inputs.save-vcpkg == 'true' && inputs.vcpkg-cache-hit != 'true'
+      shell: bash
+      env:
+        BEFORE: ${{ inputs.vcpkg-file-count }}
+      run: |
+        after=$(find vcpkg-cache vcpkg-downloads -type f 2>/dev/null | wc -l | tr -d ' ' || true)
+        echo "changed=$([ "$after" != "$BEFORE" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+    - name: Save vcpkg packages
+      if: always() && inputs.job-status == 'success' && steps.vcpkg-after.outputs.changed == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ github.workspace }}/vcpkg-cache
+          ${{ github.workspace }}/vcpkg-downloads
+        key: vcpkg-pkgs-${{ env.VCPKG_TAG }}-${{ inputs.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'external/core/ports/**') }}-full
+    # The tools that vcpkg extracted can be incomplete after a cancel. The archives stay in the entry.
+    - name: Remove incomplete vcpkg downloads
+      if: always() && inputs.job-status != 'success' && steps.vcpkg-after.outputs.changed == 'true'
+      shell: bash
+      run: rm -rf vcpkg-downloads/tools vcpkg-downloads/temp
+    - name: Save partial vcpkg packages
+      if: always() && inputs.job-status != 'success' && steps.vcpkg-after.outputs.changed == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ github.workspace }}/vcpkg-cache
+          ${{ github.workspace }}/vcpkg-downloads
+        key: vcpkg-pkgs-${{ env.VCPKG_TAG }}-${{ inputs.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'external/core/ports/**') }}-partial-${{ github.run_id }}
