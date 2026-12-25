@@ -108,16 +108,25 @@ runs:
 
     - name: Restore vcpkg tool
       id: vcpkg-tool
-      uses: actions/cache@v6
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/vcpkg
-        key: vcpkg-tool-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
+        # "v2" leaves the old entries, which have the build files of the packages.
+        key: vcpkg-tool-v2-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
     - name: Get vcpkg
       if: steps.vcpkg-tool.outputs.cache-hit != 'true'
       shell: bash
       run: |
         git clone --depth 1 --branch "$VCPKG_TAG" https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
         if [ "$RUNNER_OS" = "Windows" ]; then "$VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics; else "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics; fi
+    # Save the tool now. vcpkg builds its packages in the same folder, so an entry of the end of the job also has
+    # the build files: 818 MB on Linux.
+    - name: Save vcpkg tool
+      if: steps.vcpkg-tool.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/vcpkg
+        key: vcpkg-tool-v2-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
 
     # The key hashes the manifest and the overlay ports of the repository and of external/core. A file that
     # a repository does not have adds nothing.
