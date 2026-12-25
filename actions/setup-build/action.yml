@@ -187,7 +187,8 @@ runs:
         ccache --zero-stats
 
     # Only the "-src" and "-subbuild" folders. The "-build" folders are not kept, because ccache makes them
-    # again quickly. One entry for each preset and each version of the CMake files.
+    # again quickly. One entry for each preset and each version of the CMake files. "v2" leaves the old entries,
+    # which also have the downloaded archives.
     - name: Restore FetchContent sources
       id: deps
       uses: actions/cache/restore@v6
@@ -195,4 +196,4 @@ runs:
         path: |
           build/${{ inputs.preset }}/_deps/*-src
           build/${{ inputs.preset }}/_deps/*-subbuild
-        key: deps-${{ inputs.preset }}-${{ hashFiles('cmake/*.cmake', 'external/core/cmake/*.cmake') }}
+        key: deps-v2-${{ inputs.preset }}-${{ hashFiles('cmake/*.cmake', 'external/core/cmake/*.cmake') }}
