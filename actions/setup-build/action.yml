@@ -108,16 +108,25 @@ runs:
 
     - name: Restore vcpkg tool
       id: vcpkg-tool
-      uses: actions/cache@v6
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/vcpkg
-        key: vcpkg-tool-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
+        # "v2" leaves the old entries, which have the build files of the packages.
+        key: vcpkg-tool-v2-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
     - name: Get vcpkg
       if: steps.vcpkg-tool.outputs.cache-hit != 'true'
       shell: bash
       run: |
         git clone --depth 1 --branch "$VCPKG_TAG" https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
         if [ "$RUNNER_OS" = "Windows" ]; then "$VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics; else "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics; fi
+    # Save the tool now. vcpkg builds its packages in the same folder, so an entry of the end of the job also has
+    # the build files: 818 MB on Linux.
+    - name: Save vcpkg tool
+      if: steps.vcpkg-tool.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/vcpkg
+        key: vcpkg-tool-v2-${{ env.VCPKG_TAG }}-${{ runner.os }}-${{ runner.arch }}
 
     # The key hashes the manifest and the overlay ports of the repository and of external/core. A file that
     # a repository does not have adds nothing.
@@ -139,6 +148,25 @@ runs:
       if: contains(steps.vcpkg-pkgs.outputs.cache-matched-key, '-partial-')
       shell: bash
       run: rm -rf vcpkg-downloads/tools vcpkg-downloads/temp
+    # The GitLab server of FreeType often refuses the CI with error 429, and then no package is built. GitHub has the
+    # same file. The version and the hash come from the vcpkg port. When this step gets no file, vcpkg downloads it.
+    - name: Get the FreeType source from GitHub
+      shell: bash
+      run: |
+        port="$VCPKG_ROOT/ports/freetype"
+        version=$(sed -nE 's/.*"version[a-z-]*": *"([0-9.]+)".*/\1/p' "$port/vcpkg.json")
+        hash=$(sed -nE 's/.*SHA512 +([0-9a-f]{128}).*/\1/p' "$port/portfile.cmake")
+        tag="VER-${version//./-}"
+        file="vcpkg-downloads/freetype-freetype-$tag.tar.gz"
+        [ -f "$file" ] && exit 0
+        # vcpkg stops at a file with a wrong hash, so only a correct file gets the name that vcpkg reads.
+        if curl -fsSL --retry 3 -o "$file.part" "https://github.com/freetype/freetype/archive/$tag.tar.gz" &&
+          [ "$(cmake -E sha512sum "$file.part" | cut -d ' ' -f 1)" = "$hash" ]; then
+          mv "$file.part" "$file"
+        else
+          rm -f "$file.part"
+          echo "::warning::GitHub did not give the FreeType source that vcpkg expects"
+        fi
     - name: Count vcpkg cache files
       id: vcpkg-before
       shell: bash
