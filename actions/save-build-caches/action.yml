@@ -14,8 +14,9 @@ inputs:
     description: The configure preset, as given to setup-build.
     required: true
   triplet:
-    description: The vcpkg triplet, as given to setup-build.
-    required: true
+    description: The vcpkg triplet, as given to setup-build. A build without vcpkg leaves it out.
+    required: false
+    default: ""
   ccache-key:
     description: The name of the ccache entry, as given to setup-build.
     required: false
@@ -43,6 +44,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # The archives are already extracted in the "-src" folders. CMake reads an archive again only when the version
+    # changes, and then the entry has a different key.
+    - name: Remove the archives of the FetchContent sources
+      if: always() && env.SAVE_CACHES == 'true' && inputs.deps-cache-hit != 'true'
+      shell: bash
+      run: |
+        find "build/${{ inputs.preset }}/_deps" -type f -path '*-subbuild/*-populate-prefix/src/*' \
+          \( -name '*.zip' -o -name '*.tgz' -o -name '*.tar.*' \) -print -delete || true
     - name: Save FetchContent sources
       if: always() && env.SAVE_CACHES == 'true' && inputs.deps-cache-hit != 'true'
       uses: actions/cache/save@v6
@@ -50,7 +59,7 @@ runs:
         path: |
           build/${{ inputs.preset }}/_deps/*-src
           build/${{ inputs.preset }}/_deps/*-subbuild
-        key: deps-${{ inputs.preset }}-${{ hashFiles('cmake/*.cmake', 'external/core/cmake/*.cmake') }}
+        key: deps-v2-${{ inputs.preset }}-${{ hashFiles('cmake/*.cmake', 'external/core/cmake/*.cmake') }}
 
     - name: Show ccache statistics
       if: always()
