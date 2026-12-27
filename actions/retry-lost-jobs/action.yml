@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs the lost jobs of a completed workflow run again. A job is lost when GitHub cancels it because no runner was
+# free. See docs/ci.md.
+#
+# The caller is a workflow with the "workflow_run" event and the permission "actions: write". The action does not
+# check out or run code of the completed run, because that code can come from a fork.
+name: Retry the lost jobs of a workflow run
+description: Run the jobs again that GitHub cancelled because no runner was free.
+
+inputs:
+  run-id:
+    description: The completed workflow run (github.event.workflow_run.id).
+    required: true
+  max-attempts:
+    description: The largest number of attempts of a run, with the first one.
+    required: false
+    default: "5"
+
+runs:
+  using: composite
+  steps:
+    - name: Run the lost jobs again
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN_ID: ${{ inputs.run-id }}
+        MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+      run: '"$GITHUB_ACTION_PATH/retry_lost_jobs.sh"'
