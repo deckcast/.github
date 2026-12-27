@@ -1,5 +1,13 @@
 # Using the shared CI
 
+## The parts
+
+| Part | Contents |
+| --- | --- |
+| `.github/workflows/app-ci.yml` | The CI of a program: the format and doc summary checks, the build and the tests on each platform, and the benchmarks |
+| `actions/setup-build` | Installs the build tools, vcpkg and ccache, and restores the caches |
+| `actions/save-build-caches` | Saves the caches at the end of a job, also after a failure |
+
 ## A program
 
 The CI workflow of a program keeps its triggers, its concurrency group and its own jobs, and calls the shared workflow for the rest:
