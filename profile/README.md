@@ -3,6 +3,8 @@
   <img alt="DeckCast" src="https://raw.githubusercontent.com/deckcast/brand/main/lockups/deckcast-light.svg" height="96">
 </picture>
 
+[![maintained by Neo-Desktop](https://raw.githubusercontent.com/Neo-Desktop/Neo-Desktop/main/brand/neo-desktop-tag.svg)](https://github.com/Neo-Desktop)
+
 **Dub. Tag. Mix. Sing. Cast. Roll. Keep.**
 
 DeckCast is free, open source software for radio stations, clubs, karaoke nights and TV channels. The programs share one music library, one sound engine and one look, so your work in one program is ready in the next. They run on Windows, Linux and macOS.
